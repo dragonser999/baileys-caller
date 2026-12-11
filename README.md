@@ -12,9 +12,12 @@ Wraps WhatsApp Web's official VoIP WASM stack and uses [Baileys](https://github.
 - ✅ Stream audio from MP3/WAV files
 - ✅ Receive remote audio as `Float32Array`
 - ✅ Mute / unmute / hang up
-- ❌ Group calls
+- ✅ Outbound group calls (`startGroupCall`)
+- ✅ Join ongoing group calls from a pending offer (`joinGroupCall`)
+- ✅ Invite / remove group participants
+- ✅ Inbound group-call offers via the `incoming-call` event
 - ❌ Video
-- ❌ Inbound calls
+- ❌ Inbound 1:1 calls
 
 ## Requirements
 
@@ -74,13 +77,59 @@ Run the bundled example from a clone:
 npx tsx examples/call.mts ./auth 12345678901 ./hello.mp3
 ```
 
+### Group calls
+
+Start a call in a WhatsApp group. Pass the members (phone numbers or JIDs) or
+omit them to use the group's current roster:
+
+```ts
+const call = await client.startGroupCall("1203630XXXXXXXX@g.us", [], {
+  audioSource: "./hello.mp3",
+});
+
+call.on("connected", () => console.log("joined"));
+call.on("ended", (reason) => console.log("ended:", reason));
+await call.waitForEnd();
+```
+
+Join a group call that somebody else started. The offer arrives through the
+`incoming-call` event and stays pending (see `getPendingCalls()`):
+
+```ts
+client.on("incoming-call", async (info) => {
+  if (!info.isGroupCall) return;
+  const call = await client.joinGroupCall(info.callId, {
+    audioSource: "./hello.mp3",
+  });
+  await call.waitForEnd();
+});
+```
+
+Or auto-join every group call:
+
+```ts
+const client = new VoipClient({
+  authDir: "./auth",
+  autoJoinGroup: true,
+  audioSource: "./hello.mp3",
+});
+```
+
+Run the group example:
+
+```bash
+npx tsx examples/group-call.mts ./auth 1203630XXXXXXXX@g.us ./hello.mp3
+```
+
 ## API
 
 ### `new VoipClient(options)`
 
-| Option    | Type     | Description                                |
-|-----------|----------|--------------------------------------------|
-| `authDir` | `string` | Baileys multi-file auth state directory    |
+| Option          | Type      | Description                                                |
+|-----------------|-----------|------------------------------------------------------------|
+| `authDir`       | `string`  | Baileys multi-file auth state directory                    |
+| `autoJoinGroup` | `boolean` | Automatically join inbound group calls (default: `false`)  |
+| `audioSource`   | `string`  | Audio used for `autoJoinGroup` (default: `"silence"`)      |
 
 ### `client.connect(): Promise<void>`
 
@@ -95,13 +144,63 @@ Places an outbound call. `phoneNumber` is digits only (e.g. `"12345678901"`).
 | `audioSource` | `string \| "silence"` | Path to MP3/WAV, or `"silence"` for an empty stream      |
 | `durationMs`  | `number?`             | Auto-hangup after N ms                                   |
 
+### `client.startGroupCall(groupJid, participants?, opts?): Promise<ActiveCall>`
+
+Starts an outbound group call. `participants` may be phone numbers
+(`"919..."`), PN JIDs (`"919...@s.whatsapp.net"`) or LID JIDs (`"...@lid"`).
+Pass an empty array to call every current member of the group.
+
+| Option        | Type      | Description                                         |
+|---------------|-----------|-----------------------------------------------------|
+| `audioSource` | `string?` | Path to MP3/WAV, or `"silence"`                     |
+| `durationMs`  | `number?` | Auto-hangup after N ms                              |
+| `useVideo`    | `boolean?`| Start as a video call (default: `false`)            |
+| `chatName`    | `string?` | Display name (defaults to the group subject)        |
+
+### `client.joinGroupCall(callId, opts?): Promise<ActiveCall>`
+
+Joins a group call from a pending inbound offer. Offers are kept in
+`getPendingCalls()` and also emitted as `incoming-call` on the client.
+
+### `client.rejoinGroupCall(overrides?): Promise<ActiveCall>`
+
+Rejoins the last group call after a drop.
+
+### `client.inviteToGroupCall(phoneNumber, deviceJids?): Promise<boolean>`
+
+Invites a phone number into the active group call.
+
+### `client.removeGroupParticipant(peerJid): boolean`
+
+Removes ("kicks") a participant from the active group call.
+
+### `client.getPendingCalls(): IncomingCallInfo[]`
+
+Lists inbound group offers that have not been joined or expired yet.
+
+### `client.isBusy(): boolean` / `client.getActiveCall(): ActiveCall | null`
+
+Inspect the current call.
+
 ### `client.disconnect(): void`
 
 Closes the WhatsApp socket and releases resources.
 
+### Client events
+
+`VoipClient` extends `EventEmitter`.
+
+| Event                 | Payload                                      | When                                     |
+|-----------------------|----------------------------------------------|------------------------------------------|
+| `incoming-call`       | `IncomingCallInfo`                           | A 1:1 or group offer arrives             |
+| `group-call-started`  | `{ callId, groupJid }`                       | `startGroupCall()` issued                |
+| `group-call-joined`   | `{ callId, groupJid, from }`                 | `joinGroupCall()` succeeded              |
+| `group-call-rejoined` | `{ callId, groupJid }`                       | `rejoinGroupCall()` issued               |
+| `call-ended`          | `{ callId, reason }`                         | Any active call has ended                |
+
 ### `ActiveCall`
 
-Returned by `client.call()`. Extends `EventEmitter`.
+Returned by `client.call()`, `startGroupCall()` and `joinGroupCall()`. Extends `EventEmitter`.
 
 #### Events
 
@@ -122,6 +221,9 @@ Returned by `client.call()`. Extends `EventEmitter`.
 #### Properties
 
 - `call.callId: string`
+- `call.direction: string` — `outbound`, `group-outbound` or `group-inbound`
+- `call.from: string | null` — inbound route (participant device JID)
+- `call.groupJid: string | null` — group JID for group calls
 
 ## How it works
 
@@ -129,7 +231,8 @@ Returned by `client.call()`. Extends `EventEmitter`.
 2. The WhatsApp Web VoIP WASM stack runs in-process to negotiate the call, encode/decode Opus, and manage the RTP/SRTP session.
 3. A pthread pool of `worker_threads` mirrors the browser's Web Worker pool the WASM expects.
 4. Outbound audio is decoded with `ffmpeg`, resampled to 16 kHz mono, fed into the WASM, and delivered to the relay.
-5. Inbound audio is exposed as `Float32Array` chunks via the `audio` event.
+5. Inbound audio is exposed as `Float32Array` chunks via the `audio` event (for group calls the WASM mixes all participants into the same stream).
+6. Group calls use the WASM's `startVoipGroupCall` / `joinVoipOngoingCall` bindings; offers are tracked by the signaling bridge so `joinGroupCall()` can consume them.
 
 ## Auth state
 

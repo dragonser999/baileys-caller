@@ -433,6 +433,95 @@ export class WasmEngine {
             tcToken?.delete?.();
         }
     };
+    /**
+     * Start an outbound group call. `pnUserJids` are phone-number JIDs
+     * (`123@s.whatsapp.net`), `lidUserJids` the matching LIDs, and
+     * `deviceJidsCsv` the participants' device JIDs (despite the name it is a
+     * list, matching WhatsApp Web's `startVoipGroupCall` binding).
+     */
+    startGroupCall = (options) => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.startVoipGroupCall !== "function") {
+            throw new Error("This WASM build has no startVoipGroupCall export");
+        }
+        const pn = this.#makeStringList(options.pnUserJids ?? []);
+        const lid = this.#makeStringList(options.lidUserJids ?? []);
+        const devices = this.#makeStringList(options.deviceJidsCsv ?? []);
+        try {
+            return this.#instance.startVoipGroupCall(pn, lid, devices, String(options.callId), !!options.useVideo, String(options.groupJid), !!options.isLightWeight, String(options.scheduleId ?? ""), String(options.chatName ?? ""), String(options.chatIcon ?? ""), Number(options.callFromUI ?? 0), Number(options.lobbyEntryType ?? 0), String(options.username ?? ""));
+        }
+        finally {
+            pn?.delete?.();
+            lid?.delete?.();
+            devices?.delete?.();
+        }
+    };
+    /**
+     * Join an ongoing group call. Typically called after an inbound group offer
+     * has been handed to `handleSignalingOffer()`.
+     */
+    joinOngoingCall = (options) => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.joinVoipOngoingCall !== "function") {
+            throw new Error("This WASM build has no joinVoipOngoingCall export");
+        }
+        const pn = this.#makeStringList(options.groupParticipantsPnUserJid ?? []);
+        const lid = this.#makeStringList(options.groupParticipantsLidUserJid ?? []);
+        const devices = this.#makeStringList(options.groupParticipantsDeviceJidsCsv ?? []);
+        try {
+            return this.#instance.joinVoipOngoingCall(String(options.callId), String(options.callCreatorJid ?? ""), String(options.initialPeerJid ?? ""), pn, lid, devices, !!options.hasVideo, String(options.groupJid ?? ""), Number(options.initialGroupTransactionId ?? 0), !!options.callCreatorIsNotContact, String(options.callLinkCode ?? ""), !!options.isLightweight, String(options.scheduledId ?? ""), options.joinAndAccept !== false, String(options.chatName ?? ""), Number(options.lobbyEntryType ?? 0), !!options.isDeviceSwitch);
+        }
+        finally {
+            pn?.delete?.();
+            lid?.delete?.();
+            devices?.delete?.();
+        }
+    };
+    /** Invite one participant into the active call. */
+    inviteToCall = (options) => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.inviteToCall !== "function") {
+            throw new Error("This WASM build has no inviteToCall export");
+        }
+        const devices = this.#makeStringList(options.deviceJids ?? []);
+        try {
+            return this.#instance.inviteToCall(String(options.invitedParticipantPnUserJid ?? ""), String(options.invitedParticipantLidUserJid ?? ""), devices);
+        }
+        finally {
+            devices?.delete?.();
+        }
+    };
+    /** Remove a participant from the active call. */
+    removeCallParticipant = (peerJid) => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.removeCallParticipant !== "function") {
+            throw new Error("This WASM build has no removeCallParticipant export");
+        }
+        return this.#instance.removeCallParticipant(String(peerJid));
+    };
+    /** Accept the current inbound call (1:1 or group). */
+    acceptCall = (options = {}) => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.acceptCall !== "function") {
+            throw new Error("This WASM build has no acceptCall export");
+        }
+        this.#instance.acceptCall(options.isMicEnabled !== false, !!options.isCameraEnabled);
+    };
+    /** Reject the current inbound call. */
+    rejectCall = () => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.rejectCall !== "function") {
+            throw new Error("This WASM build has no rejectCall export");
+        }
+        this.#instance.rejectCall();
+    };
+    /** Latest `call_info` JSON from the WASM, or `undefined` when unavailable. */
+    getCallInfo = () => {
+        this.#ensureInitialized();
+        if (typeof this.#instance.getCallInfo !== "function")
+            return undefined;
+        return this.#instance.getCallInfo();
+    };
     endCall = (reason = 0, sendTerminate = true) => {
         this.#ensureInitialized();
         this.#instance.endCall(reason, sendTerminate);
@@ -544,6 +633,11 @@ export class WasmEngine {
         this.#instance._free(ptr);
     };
     // ─── private ──────────────────────────────────────────────────────────────
+    /** Whether this WASM build exposes an embind export by name. */
+    hasExport = (name) => {
+        this.#ensureInitialized();
+        return typeof this.#instance?.[name] === "function";
+    };
     #ensureInitialized = () => {
         if (!this.#initialized || !this.#instance) {
             throw new Error("WasmEngine not initialized. Call initialize() first.");

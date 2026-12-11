@@ -1,12 +1,3 @@
-/**
- * Signaling bridge.
- *
- * Glues the WASM VoIP stack to Baileys: encrypts outbound `offer` / `enc_rekey`
- * stanzas, decrypts inbound ones, manages TC tokens, multi-device JID routing,
- * and signal-session refresh.
- *
- * @author ShellTear
- */
 const S_WHATSAPP_NET = "@s.whatsapp.net";
 const TC_TOKEN_REQUEST_TIMEOUT_MS = 3500;
 const SESSION_CACHE_TTL_MS = 5 * 60_000;
@@ -47,6 +38,7 @@ export class SignalingBridge {
     #sock;
     #baileys = null;
     #voip = null;
+    #onIncomingCall;
     #observedTcTokens = new Map();
     #pendingTcTokenWaiters = new Map();
     #ensuredSignalSessions = new Map();
@@ -54,10 +46,12 @@ export class SignalingBridge {
     #remoteObfuscatedPeerByCallId = new Map();
     #remoteXmppRoutePeerByCallId = new Map();
     #incomingCallPeerById = new Map();
+    #pendingOffers = new Map();
     #outgoingSignalingQueue = Promise.resolve(undefined);
     #incomingSignalingQueue = Promise.resolve(undefined);
     constructor(config) {
         this.#sock = config.sock;
+        this.#onIncomingCall = typeof config.onIncomingCall === "function" ? config.onIncomingCall : null;
     }
     /** Hand the WASM engine in so we can dispatch ack callbacks back to it. */
     attachEngine = (voip) => {
@@ -176,6 +170,27 @@ export class SignalingBridge {
         }
     };
     getRemoteDeviceJid = (callId) => this.#remoteDevicePeerByCallId.get(callId);
+    /** Inspect a pending inbound offer without consuming it. */
+    getPendingOffer = (callId) => this.#pendingOffers.get(callId);
+    hasPendingOffer = (callId) => this.#pendingOffers.has(callId);
+    /** All inbound offers still waiting for `joinGroupCall()`. */
+    listPendingOffers = () => [...this.#pendingOffers.values()];
+    /** Take (and remove) a pending inbound offer. */
+    takePendingOffer = (callId) => {
+        const info = this.#pendingOffers.get(callId);
+        if (info)
+            this.#pendingOffers.delete(callId);
+        return info;
+    };
+    /** Detach state held for a socket that is going away. */
+    dispose = () => {
+        this.#pendingOffers.clear();
+        this.#incomingCallPeerById.clear();
+        this.#remoteDevicePeerByCallId.clear();
+        this.#remoteObfuscatedPeerByCallId.clear();
+        this.#remoteXmppRoutePeerByCallId.clear();
+        this.#voip = null;
+    };
     // ─── private — outbound signaling ─────────────────────────────────────────
     #doSendSignaling = async (peerJid, callId, xmlPayload) => {
         const { decodeBinaryNode, getBinaryNodeChild } = this.#baileys;
@@ -288,8 +303,21 @@ export class SignalingBridge {
             return;
         const incomingCallId = String(voipChild.attrs["call-id"] ?? voipChild.attrs.call_id ?? "");
         const callIdForRouting = incomingCallId || activeCallId;
-        if (activeCallId && incomingCallId && incomingCallId !== activeCallId)
+        if (activeCallId && incomingCallId && incomingCallId !== activeCallId) {
+            // Another call is already active: surface it as busy instead of dropping it.
+            try {
+                this.#onIncomingCall?.({
+                    callId: incomingCallId,
+                    from: String(node.attrs.from ?? ""),
+                    isGroupCall: String(node.attrs.from ?? "").endsWith("@g.us"),
+                    receivedAt: Date.now(),
+                    busy: true,
+                    ignored: true,
+                });
+            }
+            catch { }
             return;
+        }
         const senderDeviceJid = String(voipChild.attrs.participant ?? "") ||
             String(node.attrs.participant ?? "") ||
             String(node.attrs.from ?? "") ||
@@ -323,7 +351,7 @@ export class SignalingBridge {
         }
         const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid);
         switch (usableNode.tag) {
-            case "offer":
+            case "offer": {
                 voip.handleSignalingOffer({
                     payload: b64,
                     peerPlatform: Number(platform || 0),
@@ -334,7 +362,30 @@ export class SignalingBridge {
                     peerJid: routedPeerJid,
                     tcToken,
                 });
+                // Track the offer so `VoipClient.joinGroupCall()` can consume it, and
+                // surface it through the `incoming-call` event.
+                try {
+                    const fromAttr = String(node.attrs.from ?? "");
+                    const info = {
+                        callId: callIdForRouting,
+                        from: routedPeerJid,
+                        senderDeviceJid,
+                        callCreator: String(voipChild.attrs["call-creator"] ?? ""),
+                        groupJid: fromAttr.endsWith("@g.us") ? fromAttr : undefined,
+                        isGroupCall: fromAttr.endsWith("@g.us"),
+                        platform,
+                        appVersion,
+                        timestamp: Number(timestamp || 0),
+                        isOffline: offline,
+                        receivedAt: Date.now(),
+                    };
+                    if (callIdForRouting)
+                        this.#pendingOffers.set(callIdForRouting, info);
+                    this.#onIncomingCall?.(info);
+                }
+                catch { }
                 break;
+            }
             case "ack":
                 voip.handleSignalingAck({
                     payload: b64,
@@ -355,6 +406,7 @@ export class SignalingBridge {
                     tcToken,
                 });
                 if (callIdForRouting && (usableNode.tag === "terminate" || usableNode.tag === "reject")) {
+                    this.#pendingOffers.delete(callIdForRouting);
                     this.#incomingCallPeerById.delete(callIdForRouting);
                     this.#remoteDevicePeerByCallId.delete(callIdForRouting);
                     this.#remoteObfuscatedPeerByCallId.delete(callIdForRouting);
@@ -481,7 +533,11 @@ export class SignalingBridge {
         setNodeChildren(voipNode, children);
     };
     // ─── private — JID utilities ──────────────────────────────────────────────
+    /** Group / broadcast / newsletter JIDs must never be rewritten to a user server. */
+    #isGroupJid = (jid) => jid.endsWith("@g.us") || jid.endsWith("@broadcast") || jid.endsWith("@newsletter");
     #toBareJid = (jid) => {
+        if (this.#isGroupJid(jid))
+            return jid;
         const { jidDecode, jidEncode } = this.#baileys;
         const decoded = jidDecode(jid);
         if (!decoded?.user)
@@ -490,6 +546,8 @@ export class SignalingBridge {
         return jidEncode(decoded.user, server);
     };
     #toCallDeviceJid = (jid) => {
+        if (this.#isGroupJid(jid))
+            return jid;
         const { jidDecode, jidEncode } = this.#baileys;
         const decoded = jidDecode(jid);
         if (!decoded?.user)
@@ -500,6 +558,8 @@ export class SignalingBridge {
         return `${decoded.user}:${decoded.device}@${server}`;
     };
     #toPrimaryDeviceJid = (jid) => {
+        if (this.#isGroupJid(jid))
+            return undefined;
         const { jidDecode, jidEncode } = this.#baileys;
         const decoded = jidDecode(jid);
         if (!decoded?.user)
@@ -511,6 +571,8 @@ export class SignalingBridge {
         return jidEncode(decoded.user, server);
     };
     #hasConcreteDevice = (jid) => {
+        if (this.#isGroupJid(jid))
+            return false;
         const decoded = this.#baileys.jidDecode(jid);
         return !!decoded?.user && decoded.device != null;
     };
@@ -550,6 +612,8 @@ export class SignalingBridge {
         return this.#remoteDevicePeerByCallId.get(callId) ?? peerJid;
     };
     #expandSignalSessionTargets = (jids) => [...new Set(jids.flatMap((jid) => {
+            if (this.#isGroupJid(jid))
+                return [];
             const primary = this.#toPrimaryDeviceJid(jid);
             return primary && primary !== jid ? [primary, jid] : [jid];
         }))];
@@ -557,6 +621,10 @@ export class SignalingBridge {
         const { jidDecode, jidEncode } = this.#baileys;
         const result = new Set();
         for (const jid of jids) {
+            if (this.#isGroupJid(jid)) {
+                result.add(jid);
+                continue;
+            }
             const decoded = jidDecode(jid);
             if (!decoded?.user) {
                 result.add(jid);

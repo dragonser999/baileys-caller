@@ -58,6 +58,67 @@ export declare class WasmEngine {
         isFromDialer?: boolean;
         extraData?: Uint8Array;
     }) => unknown;
+    /**
+     * Start an outbound group call. `pnUserJids` are phone-number JIDs
+     * (`123@s.whatsapp.net`), `lidUserJids` the matching LIDs, and
+     * `deviceJidsCsv` the participants' device JIDs (despite the name it is a
+     * list, matching WhatsApp Web's `startVoipGroupCall` binding).
+     */
+    startGroupCall: (options: {
+        pnUserJids?: string[];
+        lidUserJids?: string[];
+        deviceJidsCsv?: string[];
+        callId: string;
+        useVideo?: boolean;
+        groupJid: string;
+        isLightWeight?: boolean;
+        scheduleId?: string;
+        chatName?: string;
+        chatIcon?: string;
+        callFromUI?: number;
+        lobbyEntryType?: number;
+        username?: string;
+    }) => unknown;
+    /**
+     * Join an ongoing group call. Typically called after an inbound group offer
+     * has been handed to `handleSignalingOffer()`.
+     */
+    joinOngoingCall: (options: {
+        callId: string;
+        callCreatorJid?: string;
+        initialPeerJid?: string;
+        groupParticipantsPnUserJid?: string[];
+        groupParticipantsLidUserJid?: string[];
+        groupParticipantsDeviceJidsCsv?: string[];
+        hasVideo?: boolean;
+        groupJid?: string;
+        initialGroupTransactionId?: number;
+        callCreatorIsNotContact?: boolean;
+        callLinkCode?: string;
+        isLightweight?: boolean;
+        scheduledId?: string;
+        joinAndAccept?: boolean;
+        chatName?: string;
+        lobbyEntryType?: number;
+        isDeviceSwitch?: boolean;
+    }) => unknown;
+    /** Invite one participant into the active call. */
+    inviteToCall: (options: {
+        invitedParticipantPnUserJid?: string;
+        invitedParticipantLidUserJid?: string;
+        deviceJids?: string[];
+    }) => unknown;
+    /** Remove a participant from the active call. */
+    removeCallParticipant: (peerJid: string) => unknown;
+    /** Accept the current inbound call (1:1 or group). */
+    acceptCall: (options?: {
+        isMicEnabled?: boolean;
+        isCameraEnabled?: boolean;
+    }) => void;
+    /** Reject the current inbound call. */
+    rejectCall: () => void;
+    /** Latest `call_info` JSON from the WASM, or `undefined` when unavailable. */
+    getCallInfo: () => unknown;
     endCall: (reason?: number, sendTerminate?: boolean) => void;
     setMute: (muted: boolean) => number;
     updateNetworkMedium: (networkMedium: number, networkMtu?: number) => void;
@@ -99,5 +160,7 @@ export declare class WasmEngine {
     sendAudioData: (data: Float32Array, ptr: number) => void;
     malloc: (size: number) => number;
     free: (ptr: number) => void;
+    /** Whether this WASM build exposes an embind export by name. */
+    hasExport: (name: string) => boolean;
 }
 export default WasmEngine;

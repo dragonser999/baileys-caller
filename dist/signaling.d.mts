@@ -5,8 +5,12 @@
  * stanzas, decrypts inbound ones, manages TC tokens, multi-device JID routing,
  * and signal-session refresh.
  *
+ * Group calls: offers are tracked so `VoipClient.joinGroupCall()` can pick them
+ * up, and group JIDs (`@g.us`) are preserved when routing stanzas.
+ *
  * @author ShellTear
  */
+import type { IncomingCallInfo } from "./types.mjs";
 export type BaileysSocket = {
     authState: any;
     signalRepository: any;
@@ -21,6 +25,8 @@ export type BaileysSocket = {
 };
 export type SignalingBridgeConfig = {
     sock: BaileysSocket;
+    /** Called for every inbound call/group-call offer. */
+    onIncomingCall?: (info: IncomingCallInfo) => void;
 };
 export declare class SignalingBridge {
     #private;
@@ -38,4 +44,13 @@ export declare class SignalingBridge {
     resolveLid: (pnJid: string) => Promise<string | undefined>;
     issueTcToken: (jid: string) => Promise<boolean>;
     getRemoteDeviceJid: (callId: string) => string | undefined;
+    /** Inspect a pending inbound offer without consuming it. */
+    getPendingOffer: (callId: string) => IncomingCallInfo | undefined;
+    hasPendingOffer: (callId: string) => boolean;
+    /** All inbound offers still waiting for `joinGroupCall()`. */
+    listPendingOffers: () => IncomingCallInfo[];
+    /** Take (and remove) a pending inbound offer. */
+    takePendingOffer: (callId: string) => IncomingCallInfo | undefined;
+    /** Detach state held for a socket that is going away. */
+    dispose: () => void;
 }

@@ -17,7 +17,7 @@ import { WasmEngine } from "./wasm-engine.mjs";
 import { RelayRtcTransport } from "./relay-transport.mjs";
 import { SignalingBridge } from "./signaling.mjs";
 import { AudioFeeder } from "./audio-feeder.mjs";
-import { CallState } from "./types.mjs";
+import { CallState, } from "./types.mjs";
 export { CallState } from "./types.mjs";
 const SHA256_LEN = 32;
 const loadBaileys = async () => {
@@ -71,13 +71,25 @@ export class ActiveCall extends EventEmitter {
     #endResolver;
     #endPromise;
     #endTimer = null;
+    #endGraceTimer = null;
+    #endRequested = false;
     #ended = false;
     /** @internal mirrors the source path for the audio feeder */
     _audioSource = "silence";
-    constructor(callId, engine, durationMs) {
+    /** `outbound` | `group-outbound` | `group-inbound` (inbound 1:1 is unsupported). */
+    direction;
+    /** Inbound caller / group offer route, when known. */
+    from;
+    /** Group JID for group calls. */
+    groupJid;
+    startedAt = Date.now();
+    constructor(callId, engine, durationMs, meta = {}) {
         super();
         this.callId = callId;
         this.engine = engine;
+        this.direction = meta.direction ?? "outbound";
+        this.from = meta.from ?? null;
+        this.groupJid = meta.groupJid ?? null;
         this.#endPromise = new Promise((res) => { this.#endResolver = res; });
         if (durationMs > 0) {
             this.#endTimer = setTimeout(() => this.end(), durationMs);
@@ -85,9 +97,11 @@ export class ActiveCall extends EventEmitter {
     }
     get state() { return this.#state; }
     end = () => {
-        if (this.#ended)
+        // `end()` only REQUESTS the hangup; `_forceEnd()` owns the ended state so
+        // the engine can still confirm the transition (and `waitForEnd()` resolves).
+        if (this.#ended || this.#endRequested)
             return;
-        this.#ended = true;
+        this.#endRequested = true;
         if (this.#endTimer) {
             clearTimeout(this.#endTimer);
             this.#endTimer = null;
@@ -95,7 +109,13 @@ export class ActiveCall extends EventEmitter {
         try {
             this.engine.endCall(0, true);
         }
-        catch { }
+        catch {
+            this._forceEnd("end_failed");
+            return;
+        }
+        this.#endGraceTimer = setTimeout(() => this._forceEnd("end_timeout"), 5000);
+        if (typeof this.#endGraceTimer.unref === "function")
+            this.#endGraceTimer.unref();
     };
     mute = (muted) => {
         try {
@@ -126,12 +146,16 @@ export class ActiveCall extends EventEmitter {
             clearTimeout(this.#endTimer);
             this.#endTimer = null;
         }
+        if (this.#endGraceTimer) {
+            clearTimeout(this.#endGraceTimer);
+            this.#endGraceTimer = null;
+        }
         this.emit("ended", reason);
         this.#endResolver(reason);
     };
 }
 /** Top-level client. Connects to WhatsApp and lets you place calls. */
-export class VoipClient {
+export class VoipClient extends EventEmitter {
     #config;
     #engine = null;
     #relay = null;
@@ -139,6 +163,7 @@ export class VoipClient {
     #sock = null;
     #activeCall = null;
     #baileys = null;
+    #lastGroupJoin = null;
     // Capture state populated when WASM negotiates audio params
     #capturePtr = 0;
     #captureChunkBytes = 0;
@@ -147,6 +172,7 @@ export class VoipClient {
     #captureFramesPerChunk = 320;
     #feeder = null;
     constructor(config) {
+        super();
         this.#config = config;
     }
     /** Connect to WhatsApp and bring up the WASM VoIP stack. */
@@ -220,7 +246,10 @@ export class VoipClient {
             };
             connectSocket();
         });
-        this.#signaling = new SignalingBridge({ sock: this.#sock });
+        this.#signaling = new SignalingBridge({
+            sock: this.#sock,
+            onIncomingCall: (info) => this.#handleIncomingCall(info),
+        });
         await this.#signaling.init();
         this.#relay = new RelayRtcTransport({
             onTransportMessage: (data, ip, port) => this.#engine?.handleOnTransportMessage(data, ip, port),
@@ -287,7 +316,7 @@ export class VoipClient {
         const callId = ("00" + randomBytes(16).toString("hex").slice(2)).toUpperCase();
         const call = new ActiveCall(callId, this.#engine, durationMs);
         call._audioSource = audioSource;
-        this.#activeCall = call;
+        this.#trackCall(call);
         this.#engine.startCall({
             peerJid: peerLid,
             peerPn: targetPnJid,
@@ -300,10 +329,227 @@ export class VoipClient {
         });
         return call;
     };
+    /**
+     * Start an outbound WhatsApp group call.
+     *
+     * `participants` may be phone numbers (`"919..."`), PN JIDs
+     * (`"919...@s.whatsapp.net"`) or LID JIDs (`"123...@lid"`). When omitted the
+     * group's current members are fetched with `groupMetadata()`.
+     */
+    startGroupCall = async (groupJid, participants = [], opts = {}) => {
+        if (!this.#engine || !this.#signaling)
+            throw new Error("Not connected. Call connect() first.");
+        if (this.#activeCall)
+            throw new Error("A call is already active.");
+        if (!groupJid)
+            throw new Error("startGroupCall() needs a group JID");
+        let metadata = null;
+        if (!participants.length || !opts.chatName) {
+            try {
+                metadata = await this.#sock.groupMetadata(groupJid);
+            }
+            catch { }
+        }
+        const rawParticipants = participants.length
+            ? participants
+            : (metadata?.participants ?? []).map((p) => p?.phoneNumber ?? p?.jid ?? p?.id ?? "");
+        const pnJids = [];
+        const lidJids = [];
+        for (const raw of rawParticipants) {
+            const value = String(raw ?? "").trim();
+            if (!value)
+                continue;
+            if (value.endsWith("@lid")) {
+                if (!lidJids.includes(value))
+                    lidJids.push(value);
+                continue;
+            }
+            const digits = value.replace(/\D/g, "");
+            if (!digits)
+                continue;
+            const pn = `${digits}@s.whatsapp.net`;
+            if (!pnJids.includes(pn))
+                pnJids.push(pn);
+        }
+        if (!pnJids.length && !lidJids.length) {
+            throw new Error("startGroupCall() found no callable participants in the group");
+        }
+        for (const pn of pnJids) {
+            try {
+                await this.#sock.presenceSubscribe(pn);
+            }
+            catch { }
+            try {
+                const lid = await this.#signaling.resolveLid(pn);
+                if (lid && !lidJids.includes(lid))
+                    lidJids.push(lid);
+            }
+            catch { }
+        }
+        const deviceJids = [];
+        for (const peer of [...lidJids, ...pnJids]) {
+            try {
+                const devices = await this.#signaling.discoverPeerDevices(peer);
+                for (const d of devices)
+                    if (!deviceJids.includes(d))
+                        deviceJids.push(d);
+            }
+            catch { }
+        }
+        if (!deviceJids.length)
+            deviceJids.push(...lidJids, ...pnJids);
+        await this.#signaling.ensureSessionsForPeers(deviceJids);
+        const callId = ("00" + randomBytes(16).toString("hex").slice(2)).toUpperCase();
+        const call = new ActiveCall(callId, this.#engine, opts.durationMs ?? 120_000, {
+            direction: "group-outbound",
+            groupJid,
+        });
+        call._audioSource = opts.audioSource ?? "silence";
+        this.#trackCall(call);
+        this.emit("group-call-started", { callId, groupJid });
+        this.#engine.startGroupCall({
+            pnUserJids: pnJids,
+            lidUserJids: lidJids,
+            deviceJidsCsv: deviceJids.slice(0, 32),
+            callId,
+            useVideo: !!opts.useVideo,
+            groupJid,
+            chatName: opts.chatName ?? metadata?.subject ?? "",
+        });
+        return call;
+    };
+    /**
+     * Join an inbound group call. The offer must still be pending — inspect them
+     * with `getPendingCalls()` or listen for the `incoming-call` event.
+     */
+    joinGroupCall = async (callId, opts = {}) => {
+        if (!this.#engine || !this.#signaling)
+            throw new Error("Not connected. Call connect() first.");
+        if (this.#activeCall)
+            throw new Error("A call is already active.");
+        const offer = this.#signaling.takePendingOffer(callId);
+        if (!offer) {
+            throw new Error(`No pending group offer for ${callId} (expired, joined, or unknown)`);
+        }
+        if (!offer.isGroupCall) {
+            throw new Error(`Offer ${callId} is not a group call`);
+        }
+        const groupJid = offer.groupJid ?? "";
+        const call = new ActiveCall(callId, this.#engine, opts.durationMs ?? 120_000, {
+            direction: "group-inbound",
+            from: offer.from,
+            groupJid,
+        });
+        call._audioSource = opts.audioSource ?? "silence";
+        this.#lastGroupJoin = {
+            callId,
+            callCreatorJid: offer.callCreator ?? "",
+            initialPeerJid: offer.from,
+            hasVideo: !!opts.hasVideo,
+            groupJid,
+            joinAndAccept: opts.joinAndAccept !== false,
+            chatName: opts.chatName ?? "",
+        };
+        this.#trackCall(call);
+        this.#engine.joinOngoingCall({ ...this.#lastGroupJoin });
+        this.emit("group-call-joined", { callId, groupJid, from: offer.from });
+        return call;
+    };
+    /** Rejoin the last group call after a drop. */
+    rejoinGroupCall = async (overrides = {}) => {
+        if (!this.#engine)
+            throw new Error("Not connected. Call connect() first.");
+        if (this.#activeCall)
+            throw new Error("A call is already active.");
+        if (!this.#lastGroupJoin)
+            throw new Error("No previous group call to rejoin");
+        const params = { ...this.#lastGroupJoin };
+        const call = new ActiveCall(params.callId, this.#engine, overrides.durationMs ?? 120_000, {
+            direction: "group-inbound",
+            groupJid: params.groupJid,
+        });
+        call._audioSource = overrides.audioSource ?? "silence";
+        this.#trackCall(call);
+        this.#engine.joinOngoingCall(params);
+        this.emit("group-call-rejoined", { callId: params.callId, groupJid: params.groupJid });
+        return call;
+    };
+    /** Invite a phone number into the active group call. */
+    inviteToGroupCall = async (phoneNumber, deviceJids = []) => {
+        if (!this.#activeCall)
+            throw new Error("No active call");
+        const digits = String(phoneNumber).replace(/\D/g, "");
+        if (!digits)
+            return false;
+        const pnJid = `${digits}@s.whatsapp.net`;
+        let lid = "";
+        try {
+            lid = (await this.#signaling?.resolveLid(pnJid)) ?? "";
+        }
+        catch { }
+        let devices = deviceJids;
+        if (!devices.length) {
+            try {
+                devices = (await this.#signaling?.discoverPeerDevices(lid || pnJid)) ?? [];
+            }
+            catch { }
+        }
+        try {
+            this.#engine.inviteToCall({
+                invitedParticipantPnUserJid: pnJid,
+                invitedParticipantLidUserJid: lid,
+                deviceJids: devices,
+            });
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    /** Remove ("kick") a participant from the active group call. */
+    removeGroupParticipant = (peerJid) => {
+        if (!this.#activeCall || !this.#engine)
+            throw new Error("No active call");
+        try {
+            this.#engine.removeCallParticipant(peerJid);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    /** Inbound offers (group or 1:1) still waiting to be joined. */
+    getPendingCalls = () => this.#signaling?.listPendingOffers() ?? [];
+    /** True while a call object exists (dialing, ringing or active). */
+    isBusy = () => !!this.#activeCall;
+    /** The current `ActiveCall`, or `null` when idle. */
+    getActiveCall = () => this.#activeCall;
+    /** @internal — register the active call and clear it when it ends. */
+    #trackCall = (call) => {
+        this.#activeCall = call;
+        call.once("ended", (reason) => {
+            if (this.#activeCall === call)
+                this.#activeCall = null;
+            this.emit("call-ended", { callId: call.callId, reason });
+        });
+    };
+    /** @internal — inbound offer observer. */
+    #handleIncomingCall = (info) => {
+        this.emit("incoming-call", info);
+        if (info.busy || info.ignored)
+            return;
+        if (info.isGroupCall && this.#config.autoJoinGroup) {
+            void this.joinGroupCall(info.callId, {
+                audioSource: this.#config.audioSource ?? "silence",
+            }).catch(() => { });
+        }
+    };
     /** Tear down the WhatsApp socket and release resources. */
     disconnect = () => {
         this.#activeCall?._forceEnd("disconnect");
         this.#activeCall = null;
+        this.#lastGroupJoin = null;
+        this.#signaling?.dispose();
         this.#relay?.closeAll();
         this.#engine?.destroy();
         this.#sock?.end?.();
